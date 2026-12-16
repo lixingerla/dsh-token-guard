@@ -1,0 +1,5 @@
+node_modules/
+.dsh-token-guard/
+*.log
+.DS_Store
+.vscode/
