@@ -1,0 +1,8 @@
+- insert:
+    - id: token-guard
+      name: '@local/dsh-token-guard'
+      config:
+        requestTokenThreshold: 200000
+        turnTokenThreshold: 500000
+        sessionTokenThreshold: 5000000
+        dataDir: .dsh-token-guard
