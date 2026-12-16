@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Token 守卫",
+    "description": "跨会话统计模型 token 消耗，按行为归因并按模型价格折算为金额、换算多种货币。当单次调用、单轮或单会话超过阈值时，在下一步思考前暂停并弹出 userQuestions 确认页；开启完全权限或 approval policy 为 never 时仍会触发。连续允许会让下一次阈值翻倍，新任务恢复默认值。每轮结束及会话关闭后生成 token 与费用图表、货币换算和未定价模型提示，输出到 .dsh-token-guard/token-report.html 与 cost-report.svg。阈值、模型单价和汇率均可配置；不需要管理员权限。"
+  }
+}
