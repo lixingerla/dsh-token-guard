@@ -2,7 +2,7 @@
     - id: token-guard
       name: '@local/dsh-token-guard'
       config:
-        requestTokenThreshold: 200000
-        turnTokenThreshold: 500000
-        sessionTokenThreshold: 5000000
+        requestTokenThreshold: 1000000
+        turnTokenThreshold: 2500000
+        sessionTokenThreshold: 25000000
         dataDir: .dsh-token-guard

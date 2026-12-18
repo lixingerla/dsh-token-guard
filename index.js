@@ -24,9 +24,9 @@ export const DEFAULT_PRICING = {
 export const DEFAULT_FX_RATES = { USD: 1, CNY: 7.1, EUR: 0.92, JPY: 155, GBP: 0.79, HKD: 7.8 }
 
 export const DEFAULT_CONFIG = {
-  requestTokenThreshold: 200000,
-  turnTokenThreshold: 500000,
-  sessionTokenThreshold: 5000000,
+  requestTokenThreshold: 1000000,
+  turnTokenThreshold: 2500000,
+  sessionTokenThreshold: 25000000,
   dataDir: '.dsh-token-guard',
   pricingCurrency: 'CNY',
   pricing: DEFAULT_PRICING,
@@ -37,6 +37,8 @@ export const DEFAULT_CONFIG = {
 
 export const PURPOSE = '防止智能体失控消耗 token：在下一步思考前暂停，必须经用户明确允许后才继续；拒绝则终止当前轮次。'
 const PURPOSE_EN = 'Prevent runaway token use: pause before the next reasoning step and continue only after explicit user approval; denial ends the current turn.'
+const ALLOW_LABEL = '允许一次'
+const STOP_LABEL = '停止本轮'
 const VERSION = 1
 const MODEL_VERSION = 1
 const MAX_STEPS = 2000
@@ -236,6 +238,102 @@ export function formatMoney(amount, currency) {
   return `${code} ${value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`
 }
 
+export function conversionSnapshot(totalTokens, models, config, source = 'trigger-inclusive') {
+  const primaryCurrency = config?.displayCurrencies?.[0] || 'CNY'
+  const costs = costsFromModels(models, config)
+  const converted = convertCosts(costs.byCurrency, primaryCurrency, config)
+  const pricedTokens = Math.max(0, finite(totalTokens) - finite(costs.unpricedTokens))
+  const usable = converted.amount > 0 && pricedTokens > 0
+  return {
+    source: usable ? source : 'unavailable',
+    currency: primaryCurrency,
+    totalTokens: finite(totalTokens),
+    pricedTokens,
+    cost: converted.amount,
+    tokensPerCurrency: usable ? pricedTokens / converted.amount : 0,
+    complete: converted.complete,
+    unpricedCalls: costs.unpricedCalls,
+    unpricedTokens: costs.unpricedTokens,
+  }
+}
+
+export function parseAmountInput(text, config) {
+  const raw = String(text ?? '').trim().replace(/\s+/g, ' ')
+  const match = raw.match(/^(\d+(?:\.\d+)?)\s*([A-Za-z]{3})?$/)
+  if (!match) return null
+  const amount = Number(match[1])
+  if (!(Number.isFinite(amount) && amount > 0)) return null
+  const primaryCurrency = config?.displayCurrencies?.[0] || 'CNY'
+  const currency = String(match[2] || primaryCurrency).toUpperCase()
+  if (currency === primaryCurrency) return { amount, currency, primaryAmount: amount }
+  if (!(finite(config?.fxRates?.[currency]) > 0)) return null
+  const converted = convertCosts({ [currency]: amount }, primaryCurrency, config)
+  if (!converted.complete) return null
+  return { amount, currency, primaryAmount: converted.amount }
+}
+
+function formatConversionRate(conversion) {
+  if (!conversion || !(conversion.tokensPerCurrency > 0)) return '不可用'
+  const rate = conversion.tokensPerCurrency
+  const text = rate >= 1 ? fmt(rate) : rate.toFixed(4)
+  return `1 ${conversion.currency} ≈ ${text} tokens`
+}
+
+function conversionSourceLabel(source, lang = 'zh') {
+  const labels = {
+    'turn-pre-trigger': ['本轮触发前（自用户本次提问以来）', 'turn before trigger (since the user prompt)'],
+    'session-pre-trigger': ['会话历史触发前', 'session history before trigger'],
+    'turn-current': ['本轮当前累计', 'current turn'],
+    'session-current': ['会话当前累计', 'current session'],
+    'trigger-inclusive': ['本次触发累计', 'this trigger'],
+    unavailable: ['不可用', 'unavailable'],
+  }
+  const entry = labels[source]
+  if (!entry) return source
+  return lang === 'en' ? entry[1] : entry[0]
+}
+
+function formatCostSnapshot(cost) {
+  if (!cost || cost.priced === false) return '未配置价格'
+  const amount = formatMoney(cost.amount, cost.currency)
+  return cost.complete === false ? `${amount}（汇率缺失）` : amount
+}
+
+function formatConversionCost(conversion) {
+  if (!conversion) return '—'
+  const amount = formatMoney(conversion.cost, conversion.currency)
+  const notes = []
+  if (conversion.complete === false) notes.push('汇率缺失')
+  if (finite(conversion.unpricedTokens) > 0) notes.push('未定价 token 未计入')
+  return notes.length > 0 ? `${amount}（${notes.join('，')}）` : amount
+}
+
+function formatDuration(ms) {
+  if (!(ms >= 0)) return ''
+  const seconds = Math.max(0, Math.round(ms / 1000))
+  if (seconds < 60) return `${seconds} 秒`
+  const minutes = Math.floor(seconds / 60)
+  const remain = seconds % 60
+  if (minutes < 60) return remain > 0 ? `${minutes} 分 ${remain} 秒` : `${minutes} 分`
+  const hours = Math.floor(minutes / 60)
+  return `${hours} 小时 ${minutes % 60} 分`
+}
+
+function stepCostSummary(usage, provider, model, config) {
+  const primaryCurrency = config?.displayCurrencies?.[0] || 'CNY'
+  const price = priceUsage(usage, provider, model, config)
+  if (!price.priced) {
+    return { priced: false, currency: primaryCurrency, amount: 0, complete: false }
+  }
+  const converted = convertCosts({ [price.currency]: price.amount }, primaryCurrency, config)
+  return {
+    priced: true,
+    currency: primaryCurrency,
+    amount: converted.amount,
+    complete: converted.complete,
+  }
+}
+
 export function createState(sessionId, cwd, now = Date.now()) {
   return {
     version: VERSION,
@@ -251,6 +349,8 @@ export function createState(sessionId, cwd, now = Date.now()) {
     turnBaseline: 0,
     sessionBaseline: 0,
     suppressTurn: null,
+    turnUsage: emptyBucket(),
+    turnStartedAt: null,
     behavior: '系统/初始请求',
     pendingTools: [],
     totals: emptyBucket(),
@@ -260,6 +360,7 @@ export function createState(sessionId, cwd, now = Date.now()) {
     pending: [],
     modelVersion: MODEL_VERSION,
     allowStreak: 0,
+    customThreshold: null,
   }
 }
 
@@ -301,7 +402,7 @@ function triggerBehaviorTextEn(types, details, config) {
   return parts.join('; ')
 }
 
-function evaluateTriggers(state, event, usage, config, now) {
+function evaluateTriggers(state, event, usage, config, now, preSnapshots = null) {
   if (state.suppressTurn === state.turn) return
   const pendingTypes = new Set()
   for (const id of state.pending) {
@@ -310,10 +411,18 @@ function evaluateTriggers(state, event, usage, config, now) {
   }
   const checks = []
   const multiplier = 2 ** Math.max(0, finite(state.allowStreak))
+  const customTokens = finite(state.customThreshold?.tokens)
+  const baseThresholds = customTokens > 0
+    ? { request: customTokens, turn: customTokens, session: customTokens }
+    : {
+        request: config.requestTokenThreshold,
+        turn: config.turnTokenThreshold,
+        session: config.sessionTokenThreshold,
+      }
   const thresholds = {
-    request: config.requestTokenThreshold * multiplier,
-    turn: config.turnTokenThreshold * multiplier,
-    session: config.sessionTokenThreshold * multiplier,
+    request: baseThresholds.request * multiplier,
+    turn: baseThresholds.turn * multiplier,
+    session: baseThresholds.session * multiplier,
   }
   if (usage.totalTokens >= thresholds.request) checks.push('request')
   if (state.turnTotal - state.turnBaseline >= thresholds.turn) checks.push('turn')
@@ -325,6 +434,23 @@ function evaluateTriggers(state, event, usage, config, now) {
   const primaryCurrency = config.displayCurrencies?.[0] || 'CNY'
   const totalCost = costsFromModels(state.totals.models, config)
   const convertedCost = convertCosts(totalCost.byCurrency, primaryCurrency, config)
+  const lastStep = state.steps[state.steps.length - 1]
+  const answerCost = lastStep
+    ? stepCostSummary(usage, lastStep.provider, lastStep.model, config)
+    : { priced: false, currency: primaryCurrency, amount: 0, complete: false }
+  const turnNow = conversionSnapshot(state.turnUsage.totalTokens, state.turnUsage.models, config, 'turn-current')
+  const sessionNow = conversionSnapshot(state.totals.totalTokens, state.totals.models, config, 'session-current')
+  const preTurn = preSnapshots?.turn || null
+  const preSession = preSnapshots?.session || null
+  const conversion = preTurn && preTurn.tokensPerCurrency > 0
+    ? preTurn
+    : preSession && preSession.tokensPerCurrency > 0
+      ? preSession
+      : turnNow.tokensPerCurrency > 0
+        ? turnNow
+        : sessionNow
+  const eventTime = finite(event?.time) || now
+  const elapsedMs = state.turnStartedAt ? Math.max(0, eventTime - state.turnStartedAt) : null
   const details = {
     types,
     requestTokens: usage.totalTokens,
@@ -335,11 +461,7 @@ function evaluateTriggers(state, event, usage, config, now) {
     turnBaseline: state.turnBaseline,
     sessionBaseline: state.sessionBaseline,
     thresholds,
-    baseThresholds: {
-      request: config.requestTokenThreshold,
-      turn: config.turnTokenThreshold,
-      session: config.sessionTokenThreshold,
-    },
+    baseThresholds,
     multiplier,
     allowStreak: finite(state.allowStreak),
     topBehavior: top.label,
@@ -351,12 +473,42 @@ function evaluateTriggers(state, event, usage, config, now) {
       unpricedCalls: totalCost.unpricedCalls,
       unpricedTokens: totalCost.unpricedTokens,
     },
+    answer: {
+      tokens: usage.totalTokens,
+      cost: answerCost,
+    },
+    turn: {
+      tokens: state.turnUsage.totalTokens,
+      cost: turnNow,
+      elapsedMs,
+    },
+    turnBefore: preTurn || {
+      source: 'unavailable',
+      currency: primaryCurrency,
+      totalTokens: 0,
+      pricedTokens: 0,
+      cost: 0,
+      tokensPerCurrency: 0,
+      complete: false,
+      unpricedCalls: 0,
+      unpricedTokens: 0,
+    },
+    conversion,
+    customThreshold: state.customThreshold
+      ? {
+          tokens: state.customThreshold.tokens,
+          amount: state.customThreshold.amount,
+          currency: state.customThreshold.currency,
+          primaryAmount: state.customThreshold.primaryAmount,
+          primaryCurrency: state.customThreshold.primaryCurrency,
+        }
+      : null,
   }
   const behavior = triggerBehaviorText(types, details, config)
   const trigger = {
-    id: `t${Number(event.seq)}-${now}`,
+    id: `t${Number(event.seq)}-${eventTime}`,
     sessionId: state.sessionId,
-    time: now,
+    time: eventTime,
     turn: state.turn,
     step: state.step,
     behavior,
@@ -383,6 +535,7 @@ export function foldEvent(state, event, config = DEFAULT_CONFIG, now = Date.now(
   const type = event.type
   const data = event.data || {}
   const evaluate = options.evaluate !== false
+  const eventTime = finite(event?.time) || now
 
   if (type === 'turn/start') {
     state.turn = finite(data.turn) || state.turn
@@ -392,6 +545,9 @@ export function foldEvent(state, event, config = DEFAULT_CONFIG, now = Date.now(
     state.suppressTurn = null
     state.pendingTools = []
     state.allowStreak = 0
+    state.customThreshold = null
+    state.turnUsage = emptyBucket()
+    state.turnStartedAt = eventTime
   } else if (type === 'turn/end') {
     state.turnOpen = false
   } else if (type === 'user/message') {
@@ -405,6 +561,12 @@ export function foldEvent(state, event, config = DEFAULT_CONFIG, now = Date.now(
     state.step = finite(data.step) || state.step
     const usage = normalizeUsage(data.usage)
     if (usage.totalTokens > 0) {
+      const preSnapshots = evaluate
+        ? {
+            turn: conversionSnapshot(state.turnUsage.totalTokens, state.turnUsage.models, config, 'turn-pre-trigger'),
+            session: conversionSnapshot(state.totals.totalTokens, state.totals.models, config, 'session-pre-trigger'),
+          }
+        : null
       const label = state.pendingTools.length
         ? `工具: ${[...new Set(state.pendingTools)].sort().join(' + ')}`
         : (state.behavior || '模型续写')
@@ -412,12 +574,13 @@ export function foldEvent(state, event, config = DEFAULT_CONFIG, now = Date.now(
       const model = String(data.message?.source?.model || '')
       const modelKey = modelKeyOf(provider, model)
       addUsage(state.totals, usage, modelKey)
+      addUsage(state.turnUsage, usage, modelKey)
       state.turnTotal += usage.totalTokens
       state.byBehavior[label] ||= emptyBucket()
       addUsage(state.byBehavior[label], usage, modelKey)
       state.steps.push({
         seq,
-        time: now,
+        time: eventTime,
         turn: state.turn,
         step: state.step,
         behavior: label,
@@ -426,7 +589,7 @@ export function foldEvent(state, event, config = DEFAULT_CONFIG, now = Date.now(
         usage,
       })
       if (state.steps.length > MAX_STEPS) state.steps = state.steps.slice(-MAX_STEPS)
-      if (evaluate) evaluateTriggers(state, event, usage, config, now)
+      if (evaluate) evaluateTriggers(state, event, usage, config, eventTime, preSnapshots)
     }
     state.pendingTools = []
     state.behavior = '模型续写'
@@ -481,6 +644,24 @@ function hydrateLoaded(raw, sessionId, cwd) {
   state.pending = Array.isArray(raw?.pending) ? raw.pending : []
   state.pendingTools = Array.isArray(raw?.pendingTools) ? raw.pendingTools : []
   state.modelVersion = raw?.modelVersion === undefined ? 0 : finite(raw.modelVersion)
+  if (raw?.turnUsage && typeof raw.turnUsage === 'object') {
+    state.turnUsage = { ...emptyBucket(), ...raw.turnUsage }
+  } else {
+    state.turnUsage = emptyBucket()
+    for (const step of state.steps) {
+      if (!step || !step.usage || Number(step.turn) !== Number(state.turn)) continue
+      addUsage(state.turnUsage, normalizeUsage(step.usage), modelKeyOf(step.provider, step.model))
+    }
+  }
+  state.turnStartedAt = finite(raw?.turnStartedAt) || null
+  if (!state.turnStartedAt) {
+    const times = state.steps
+      .filter((step) => Number(step?.turn) === Number(state.turn))
+      .map((step) => finite(step?.time))
+      .filter(Boolean)
+    if (times.length > 0) state.turnStartedAt = Math.min(...times)
+  }
+  state.customThreshold = raw?.customThreshold && typeof raw.customThreshold === 'object' ? raw.customThreshold : null
   return state
 }
 
@@ -719,6 +900,62 @@ export function generateReport(cwd, rawConfig = DEFAULT_CONFIG, now = Date.now()
     const converted = convertCosts({ [priced.currency]: priced.amount }, primaryCurrency, config)
     return { priced: true, amount: converted.amount, currency: primaryCurrency, complete: converted.complete }
   }
+  const turnMap = new Map()
+  for (const step of steps) {
+    const key = `${step.sessionId}::${step.turn}`
+    let turn = turnMap.get(key)
+    if (!turn) {
+      turn = {
+        sessionId: step.sessionId,
+        turn: finite(step.turn),
+        calls: 0,
+        totalTokens: 0,
+        cost: 0,
+        costComplete: true,
+        unpricedCalls: 0,
+        unpricedTokens: 0,
+        startedAt: null,
+        endedAt: null,
+      }
+      turnMap.set(key, turn)
+    }
+    turn.calls += 1
+    turn.totalTokens += finite(step.usage?.totalTokens)
+    const cost = stepCost(step)
+    if (cost.priced) {
+      turn.cost += cost.amount
+      if (cost.complete === false) turn.costComplete = false
+    } else {
+      turn.costComplete = false
+      turn.unpricedCalls += 1
+      turn.unpricedTokens += finite(step.usage?.totalTokens)
+    }
+    const time = finite(step.time)
+    if (time > 0) {
+      if (turn.startedAt === null || time < turn.startedAt) turn.startedAt = time
+      if (turn.endedAt === null || time > turn.endedAt) turn.endedAt = time
+    }
+  }
+  const turns = [...turnMap.values()].sort((a, b) =>
+    (a.startedAt || 0) - (b.startedAt || 0) || String(a.sessionId).localeCompare(String(b.sessionId)) || a.turn - b.turn)
+  const turnCostNote = (turn) => {
+    const notes = []
+    if (turn.unpricedCalls > 0) notes.push('含未定价')
+    else if (turn.costComplete === false) notes.push('汇率缺失')
+    return notes.length > 0 ? `（${notes.join('，')}）` : ''
+  }
+  const turnRows = turns.length ? turns.map((turn) => {
+    const start = turn.startedAt
+      ? new Date(turn.startedAt).toLocaleString('zh-CN', { hour12: false })
+      : '—'
+    return `<tr>
+      <td>${escapeHtml(turn.sessionId)} / 第 ${fmt(turn.turn)} 轮</td>
+      <td>${escapeHtml(start)}</td>
+      <td>${fmt(turn.calls)}</td>
+      <td>${fmt(turn.totalTokens)}</td>
+      <td>${escapeHtml(formatMoney(turn.cost, primaryCurrency))}${escapeHtml(turnCostNote(turn))}</td>
+    </tr>`
+  }).join('') : `<tr><td colspan="5">暂无轮次数据 / No turn data yet</td></tr>`
   const fxSummary = Object.entries(config.fxRates).map(([currency, rate]) => `${currency} ${rate}`).join(' · ')
   const timeText = new Date(now).toLocaleString('zh-CN', { hour12: false })
   const svg = renderBarChart(byBehavior)
@@ -789,6 +1026,8 @@ ${unpricedNote ? `<p class="note">${escapeHtml(unpricedNote)}</p>` : ''}
 <div class="panel chart">${costSvg}</div>
 <h2>按模型费用 / Cost by model</h2>
 <div class="panel"><table><thead><tr><th>模型 / Model</th><th>调用 / Calls</th><th>Token</th><th>费用 / Cost (${escapeHtml(primaryCurrency)})</th><th>状态 / Status</th></tr></thead><tbody>${modelCostRows}</tbody></table></div>
+<h2>每次提问/回答费用（按轮次） / Cost per user request / answer (by turn)</h2>
+<div class="panel"><table><thead><tr><th>会话 / 轮次</th><th>开始时间 / Start</th><th>调用 / Calls</th><th>Token</th><th>费用 / Cost (${escapeHtml(primaryCurrency)})</th></tr></thead><tbody>${turnRows}</tbody></table></div>
 <h2>触发行为与触发目的 / Trigger behavior and purpose</h2>
 <div class="panel"><table><thead><tr><th>时间 / Time</th><th>会话 / Session</th><th>触发行为 / Trigger behavior</th><th>触发目的 / Trigger purpose</th><th>结果 / Decision</th></tr></thead><tbody>${triggerRows}</tbody></table></div>
 <h2>最消耗 token 的单次步骤 / Top single steps</h2>
@@ -802,7 +1041,9 @@ ${unpricedNote ? `<p class="note">${escapeHtml(unpricedNote)}</p>` : ''}
 <p><strong>归因：</strong>用户消息后的调用记为“用户消息”；工具结果后的调用记为“工具: 名称”（并行工具用 + 连接）；没有新用户/工具输入的连续调用记为“模型续写”。数据来自会话日志中 assistant/message 的 usage。总消耗以 provider 的 totalTokens 优先，否则 input + output；该总数包含缓存读取 token。</p>
 <p><strong>计费：</strong>费用 =（inputTokens × input 单价 + cacheReadTokens × cacheRead 单价 + cacheWriteTokens × cacheWrite 单价 + outputTokens × output 单价）÷ 1,000,000；reasoning tokens 已包含在输出中，不重复计费。单价来自配置中的模型价格表，未配置价格的调用不会被猜价，单独列为未计价。默认价格是参考值，请按使用的模型和服务商更新。</p>
 <p><strong>汇率：</strong>金额按配置的汇率换算：目标金额 = 原金额 ÷ fxRates[原币种] × fxRates[目标币种]。当前参考汇率（每 1 ${escapeHtml(config.fxBaseCurrency)}）：${escapeHtml(fxSummary)}。默认汇率为参考值，可修改。</p>
-<p><strong>限制：</strong>暂停发生在下一步思考前，不会中止正在流式生成的模型调用；首次启用时历史消耗只入账、不追溯弹窗；主会话通过 userQuestions 弹出确认页，不依赖 approval policy（开启完全权限/never 仍会弹出）；子智能体不能直接调用 userQuestions，会回退到 approval，若其策略为 never 则会被安全拒绝。</p>
+<p><strong>消耗显示：</strong>警报窗口显示本次模型回答的费用、本轮自用户本次提问以来至触发前的累计费用、本轮含本次回答的累计费用与会话累计费用；报告按轮次列出每次提问/回答的费用。</p>
+<p><strong>自定义阈值：</strong>警报窗口可输入新的告警金额（默认主币种，可带已配置的币种代码）。系统按触发前的消耗比把金额换算为 token，统一设为当前任务的单次/单轮/单会话阈值，并将连续允许倍数重置、以当前消耗为新起点；选择“允许一次”保持原阈值，选择“停止本轮”终止当前轮次。新任务（turn/start）恢复默认阈值。</p>
+<p><strong>限制：</strong>暂停发生在下一步思考前，不会中止正在流式生成的模型调用；首次启用时历史消耗只入账、不追溯弹窗；主会话通过 userQuestions 弹出确认页，不依赖 approval policy（开启完全权限/never 仍会弹出）；金额自定义只在 userQuestions 确认页可用，子智能体回退到 approval 时不支持金额输入；子智能体在 approval policy 为 never 时会被安全拒绝。</p>
 </div>
 <p class="note">原始数据：${escapeHtml(path.join(path.resolve(cwd, config.dataDir), 'sessions'))} · 最消耗行为：${escapeHtml(top.label || '暂无')}（${fmt(top.tokens)} tokens） · 最花钱行为：${escapeHtml(topCost.label || '暂无')}（${escapeHtml(formatMoney(topCost.amount || 0, primaryCurrency))}）</p>
 </main></body></html>`
@@ -813,6 +1054,14 @@ ${unpricedNote ? `<p class="note">${escapeHtml(unpricedNote)}</p>` : ''}
   const costBehaviorMd = costEntries.length
     ? costEntries.slice(0, 10).map((entry) => `| ${entry.label.replace(/\|/g, '\\|')} | ${formatMoney(entry.amount, primaryCurrency)} | ${fmt(entry.tokens)} |`).join('\n')
     : '| 暂无 | 0 | 0 |'
+  const turnMd = turns.length
+    ? turns.map((turn) => {
+        const start = turn.startedAt
+          ? new Date(turn.startedAt).toLocaleString('zh-CN', { hour12: false })
+          : '—'
+        return `| ${turn.sessionId} / 第${fmt(turn.turn)}轮 | ${start} | ${fmt(turn.calls)} | ${fmt(turn.totalTokens)} | ${formatMoney(turn.cost, primaryCurrency)}${turnCostNote(turn)} |`
+      }).join('\n')
+    : '| 暂无 | — | 0 | 0 | 0 |'
   const md = `# Token 守卫报告
 
 生成时间：${timeText}
@@ -845,6 +1094,12 @@ ${costBehaviorMd}
 |---|---:|---:|---:|
 ${costModelMd}
 
+## 每次提问/回答费用（按轮次）
+
+| 会话/轮次 | 开始时间 | 调用 | Token | 费用 (${primaryCurrency}) |
+|---|---|---|---:|---:|
+${turnMd}
+
 ## 触发行为与目的
 
 ${triggers.length ? triggers.map((t) => `### ${new Date(t.time || 0).toLocaleString('zh-CN', { hour12: false })} · ${t.sessionId}\n\n- 触发行为：${t.behavior || ''}\n- 触发目的：${t.purpose || PURPOSE}\n- 用户决定：${t.decision || '待确认'}`).join('\n\n') : '尚未触发阈值。'}
@@ -852,6 +1107,8 @@ ${triggers.length ? triggers.map((t) => `### ${new Date(t.time || 0).toLocaleStr
 ## 触发规则
 
 单次调用 ≥ ${fmt(config.requestTokenThreshold)}；单轮自上次放行后新增 ≥ ${fmt(config.turnTokenThreshold)}；单会话自上次放行后新增 ≥ ${fmt(config.sessionTokenThreshold)}。触发后暂停下一步思考，用户允许才继续。连续允许后，下一次阈值翻倍；新一轮任务恢复默认值。
+
+警报窗口会显示本次模型回答费用、本轮自用户本次提问以来至触发前的累计费用以及会话累计费用。输入新的告警金额并按触发前消耗比换算后，当前任务的单次/单轮/单会话阈值会统一设为该 token 数，连续允许倍数重置，并以当前消耗为新起点；新任务恢复默认值。
 
 费用按配置的模型单价计算，未配置价格的模型不计入费用；汇率：每 1 ${config.fxBaseCurrency} = ${Object.entries(config.fxRates).map(([currency, rate]) => `${currency} ${rate}`).join(' / ')}。默认价格和汇率为参考值，可在配置中更新。历史消耗在首次启用时只入账、不追溯拦截。
 `
@@ -873,6 +1130,7 @@ ${triggers.length ? triggers.map((t) => `### ${new Date(t.time || 0).toLocaleStr
       byBehavior: behaviorCosts,
     },
     models: modelRows,
+    turns,
     pricing: {
       pricingCurrency: config.pricingCurrency,
       fxBaseCurrency: config.fxBaseCurrency,
@@ -952,30 +1210,51 @@ export function apply(ctx, rawConfig) {
 
   const gateText = (state, decided) => {
     const first = decided[0]
+    const latest = decided[decided.length - 1]
     const multiplier = finite(first?.details?.multiplier) || 2 ** Math.max(0, finite(state.allowStreak))
     const streak = finite(first?.details?.allowStreak ?? state.allowStreak)
     const nextMultiplier = multiplier * 2
     const behaviorsZh = decided.map((t) => t.behavior).join('；')
     const behaviorsEn = decided.map((t) => t.behaviorEn || t.behavior).join('; ')
-    const questionZh = `Token 守卫：检测到大量 token 消耗（当前阈值倍数 ×${multiplier}）。是否允许继续下一步思考？`
-    const questionEn = `Token guard: unusually high token consumption (threshold multiplier ×${multiplier}). Allow the next reasoning step?`
-    const detailZh = `【触发行为】${behaviorsZh}\n【触发目的】${PURPOSE}\n【连续允许】${streak} 次；本次允许后，下一次触发阈值将放大 ${nextMultiplier} 倍。\n【处理】允许只放行本次；拒绝或关闭页面将终止当前轮次。`
-    const detailEn = `[Trigger behavior] ${behaviorsEn}\n[Purpose] ${PURPOSE_EN}\n[Consecutive allows] ${streak}; after allowing, the next trigger threshold is multiplied by ${nextMultiplier}.\n[Action] Allow continues once; rejecting or closing ends the current turn.`
+    const primaryCurrency = config.displayCurrencies?.[0] || 'CNY'
+    const lastStep = state.steps[state.steps.length - 1]
+    const answer = latest?.details?.answer || {
+      tokens: finite(lastStep?.usage?.totalTokens),
+      cost: lastStep
+        ? stepCostSummary(lastStep.usage, lastStep.provider, lastStep.model, config)
+        : { priced: false, currency: primaryCurrency, amount: 0, complete: false },
+    }
+    const fallbackTurn = conversionSnapshot(state.turnUsage.totalTokens, state.turnUsage.models, config, 'turn-current')
+    const turnBefore = latest?.details?.turnBefore || fallbackTurn
+    const turn = latest?.details?.turn || { tokens: state.turnUsage.totalTokens, cost: fallbackTurn, elapsedMs: null }
+    const storedConversion = latest?.details?.conversion
+    const conversion = storedConversion && storedConversion.tokensPerCurrency > 0
+      ? storedConversion
+      : fallbackTurn.tokensPerCurrency > 0
+        ? fallbackTurn
+        : conversionSnapshot(state.totals.totalTokens, state.totals.models, config, 'session-current')
+    const sourceLabel = conversionSourceLabel(conversion.source)
+    const rateText = formatConversionRate(conversion)
+    const available = conversion.tokensPerCurrency > 0
+    const durationText = formatDuration(turn?.elapsedMs)
+    const costShort = `本轮触发前（自你本次提问以来）：${fmt(turnBefore.totalTokens)} tokens，约 ${formatConversionCost(turnBefore)}${durationText ? `，耗时约 ${durationText}` : ''}；本次回答：${fmt(answer.tokens)} tokens，约 ${formatCostSnapshot(answer.cost)}`
+    const costDetail = `${costShort}；本轮累计（含本次回答）：${fmt(turn.tokens)} tokens，约 ${formatConversionCost(turn.cost)}`
+    const amountPrompt = available
+      ? `输入新的告警金额（默认 ${conversion.currency}，可输入如 50 或 50 USD）并提交，将按${sourceLabel}消耗比折算为 token 新阈值并允许本次继续；也可选择下方选项。`
+      : `当前没有可用的消耗比（模型价格未配置），无法按金额换算；请选择下方“${ALLOW_LABEL}”或“${STOP_LABEL}”。`
+    const questionZh = `Token 守卫：检测到大量 token 消耗（阈值倍数 ×${multiplier}）。${costShort}。${amountPrompt}`
+    const detailZh = `【触发行为】${behaviorsZh}\n【触发目的】${PURPOSE}\n【消耗情况】${costDetail}\n【换算比例】${sourceLabel}：${rateText}\n【自定义阈值】输入金额并提交：允许本次继续；将当前任务的单次/单轮/单会话阈值统一设为该金额折算后的 token 数；连续允许倍数重置为默认；并以当前消耗为新起点重新计数。选择“${ALLOW_LABEL}”保持当前阈值并继续；选择“${STOP_LABEL}”终止当前轮次。新任务恢复默认阈值。\n【倍数】当前连续允许 ${streak} 次；选择“允许一次”后，下一次触发阈值会再放大 ${nextMultiplier} 倍；输入金额会重置该倍数。\n【输入格式】正数金额，默认 ${conversion.currency}，也可加已配置的币种代码，如 50 CNY 或 50 USD。`
+    const costEn = `turn before trigger: ${fmt(turnBefore.totalTokens)} tokens, about ${formatConversionCost(turnBefore)}; last answer: ${fmt(answer.tokens)} tokens, about ${formatCostSnapshot(answer.cost)}`
+    const approvalZh = `【Token 守卫｜触发行为】${behaviorsZh}\n【触发目的】${PURPOSE}\n【消耗情况】${costDetail}\n【处理】智能体已暂停下一步思考。选择“允许”仅放行这一次继续；选择“拒绝”将终止当前轮次。`
+    const approvalEn = `[Token guard | trigger behavior] ${behaviorsEn}\n[Purpose] ${PURPOSE_EN}\n[Cost] ${costEn}.\n[Action] The agent is paused before the next reasoning step. Allow continues once; Reject ends the current turn.`
     return {
-      approve: 'Allow once',
-      reject: 'Stop turn',
+      approve: ALLOW_LABEL,
+      reject: STOP_LABEL,
       questionZh,
-      questionEn,
       detailZh,
-      detailEn,
-      reasonZh: `${detailZh}\n${questionZh}`,
-      reasonEn: `${detailEn}\n${questionEn}`,
-      display: {
-        question: { en: questionEn, zh: questionZh },
-        detail: { en: detailEn, zh: detailZh },
-        approve: { en: 'Allow once', zh: '允许一次' },
-        reject: { en: 'Stop turn', zh: '停止本轮' },
-      },
+      approvalZh,
+      approvalEn,
+      conversion,
     }
   }
 
@@ -1015,39 +1294,111 @@ export function apply(ctx, rawConfig) {
       const text = gateText(state, pending)
       let outcome = 'unavailable'
       let source = 'none'
+      let customRecord = null
       const questions = ctx.get('userQuestions')
       if (questions) {
         try {
-          const answer = await questions.ask({
-            agent: payload.agent,
-            signal: payload.signal,
-            questions: [{
-              id: 'token-guard-pause',
-              question: text.questionZh,
-              detail: text.detailZh,
-              options: [{ label: text.approve }, { label: text.reject }],
-              intent: {
-                kind: 'approval',
-                approve: text.approve,
-                reject: text.reject,
-                display: text.display,
-              },
-            }],
-          })
-          const answers = Array.isArray(answer?.answers) ? answer.answers : []
-          const item = answers.find((entry) => entry?.id === 'token-guard-pause')
-          const allowed = answers.length === 1 && item && !item.custom?.trim() &&
-            Array.isArray(item.selected) && item.selected.length === 1 && item.selected[0] === text.approve
-          outcome = allowed ? 'allowed-once' : 'rejected'
-          source = 'user-questions'
-        } catch (error) {
-          const code = error?.code
-          if (code === 'ASK_ABORTED' || code === 'ASK_CANCELLED' || payload.signal?.aborted) {
-            outcome = 'cancelled'
+          let handled = false
+          let retryNote = ''
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const questionText = retryNote ? `${text.questionZh}\n${retryNote}` : text.questionZh
+            let answer
+            try {
+              answer = await questions.ask({
+                agent: payload.agent,
+                signal: payload.signal,
+                questions: [{
+                  id: 'token-guard-pause',
+                  header: 'Token 守卫',
+                  question: questionText,
+                  detail: text.detailZh,
+                  options: [
+                    { label: text.approve, description: '保持当前阈值，只允许本次继续。' },
+                    { label: text.reject, description: '不更新阈值，终止当前轮次。' },
+                  ],
+                  multiSelect: false,
+                }],
+              })
+            } catch (error) {
+              const code = error?.code
+              if (code === 'ASK_ABORTED' || code === 'ASK_CANCELLED' || payload.signal?.aborted) {
+                outcome = 'cancelled'
+                source = 'user-questions'
+                handled = true
+                break
+              }
+              throw error
+            }
+            if (payload.signal?.aborted) {
+              outcome = 'cancelled'
+              source = 'user-questions'
+              handled = true
+              break
+            }
+            const answers = Array.isArray(answer?.answers) ? answer.answers : []
+            const item = answers.find((entry) => entry?.id === 'token-guard-pause')
+            if (!item) {
+              outcome = 'rejected'
+              source = 'user-questions'
+              handled = true
+              break
+            }
+            const customText = typeof item.custom === 'string' ? item.custom.trim() : ''
+            if (customText) {
+              const parsed = parseAmountInput(customText, config)
+              if (!parsed) {
+                retryNote = '金额格式无效，请输入正数，例如 50 或 50 CNY。'
+                continue
+              }
+              const conversion = text.conversion
+              if (!conversion || !(conversion.tokensPerCurrency > 0)) {
+                retryNote = '当前没有可用的消耗比（模型价格未配置），请选择允许或停止。'
+                continue
+              }
+              const tokens = Math.min(
+                Number.MAX_SAFE_INTEGER,
+                Math.max(1, Math.round(parsed.primaryAmount * conversion.tokensPerCurrency)),
+              )
+              customRecord = {
+                amount: parsed.amount,
+                currency: parsed.currency,
+                primaryAmount: parsed.primaryAmount,
+                primaryCurrency: conversion.currency,
+                tokens,
+                conversion: { ...conversion },
+                setAt: Date.now(),
+                turn: state.turn,
+                triggerIds: pending.map((trigger) => trigger.id),
+              }
+              outcome = 'allowed-once'
+              source = 'user-questions'
+              handled = true
+              break
+            }
+            const selected = Array.isArray(item.selected) ? item.selected : []
+            if (selected.length === 1 && selected[0] === text.approve) {
+              outcome = 'allowed-once'
+              source = 'user-questions'
+              handled = true
+              break
+            }
+            if (selected.length === 1 && selected[0] === text.reject) {
+              outcome = 'rejected'
+              source = 'user-questions'
+              handled = true
+              break
+            }
+            outcome = 'rejected'
             source = 'user-questions'
-          } else {
-            console.warn('[token-guard] user question failed, trying approval fallback:', code || error?.message || error)
+            handled = true
+            break
           }
+          if (!handled) {
+            outcome = 'rejected'
+            source = 'user-questions'
+          }
+        } catch (error) {
+          console.warn('[token-guard] user question failed, trying approval fallback:', error?.code || error?.message || error)
         }
       }
       if (source === 'none') {
@@ -1057,8 +1408,8 @@ export function apply(ctx, rawConfig) {
             outcome = await approval.request({
               agent: payload.agent,
               toolName: 'token_guard',
-              reason: text.reasonZh,
-              displayReason: { en: text.reasonEn, zh: text.reasonZh, 'zh-CN': text.reasonZh },
+              reason: text.approvalZh,
+              displayReason: { en: text.approvalEn, zh: text.approvalZh, 'zh-CN': text.approvalZh },
               signal: payload.signal,
             })
             source = 'approval'
@@ -1071,6 +1422,21 @@ export function apply(ctx, rawConfig) {
       }
       const decided = finalizeApproval(state, outcome)
       for (const trigger of decided) trigger.decisionSource = source
+      if (customRecord && outcome === 'allowed-once' && decided.length > 0) {
+        state.customThreshold = customRecord
+        state.allowStreak = 0
+        state.turnBaseline = state.turnTotal
+        state.sessionBaseline = state.totals.totalTokens
+        const amountLabel = `${customRecord.amount} ${customRecord.currency}`
+        const tokenLabel = `${fmt(customRecord.tokens)} tokens`
+        const rateLabel = formatConversionRate(customRecord.conversion)
+        const sourceLabel = conversionSourceLabel(customRecord.conversion.source)
+        for (const trigger of decided) {
+          trigger.customThreshold = { ...customRecord }
+          trigger.behavior += `；用户设置新阈值：${amountLabel} ≈ ${tokenLabel}（按${sourceLabel}消耗比 ${rateLabel}）`
+          trigger.behaviorEn += `; user set threshold: ${amountLabel} ≈ ${tokenLabel} (rate ${rateLabel})`
+        }
+      }
       saveState(state, config)
       if (outcome === 'allowed-once') return decision
       return { kind: 'reject' }

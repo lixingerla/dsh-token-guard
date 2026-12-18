@@ -11,8 +11,13 @@ import {
   generateReport,
   normalizeConfig,
   convertCosts,
+  parseAmountInput,
   priceUsage,
 } from '../index.js'
+
+assert.equal(DEFAULT_CONFIG.requestTokenThreshold, 1000000)
+assert.equal(DEFAULT_CONFIG.turnTokenThreshold, 2500000)
+assert.equal(DEFAULT_CONFIG.sessionTokenThreshold, 25000000)
 
 const baseConfig = normalizeConfig({
   ...DEFAULT_CONFIG,
@@ -39,15 +44,22 @@ assert.equal(priced.amount, 5)
 const converted = convertCosts({ CNY: 5 }, 'USD', baseConfig)
 assert.ok(Math.abs(converted.amount - 5 / 7) < 1e-12)
 assert.equal(converted.complete, true)
+assert.deepEqual(parseAmountInput('50', baseConfig), { amount: 50, currency: 'CNY', primaryAmount: 50 })
+const usdAmount = parseAmountInput('50 USD', baseConfig)
+assert.equal(usdAmount.currency, 'USD')
+assert.ok(Math.abs(usdAmount.primaryAmount - 350) < 1e-9)
+assert.equal(parseAmountInput('0', baseConfig), null)
+assert.equal(parseAmountInput('abc', baseConfig), null)
+assert.equal(parseAmountInput('50 XYZ', baseConfig), null)
 
 // 2. Token accounting, model accounting, costs and escalation.
 const state = createState('smoke-session', 'C:/tmp/project')
 const usage = (input, output, total, extra = {}) => ({ inputTokens: input, outputTokens: output, totalTokens: total, ...extra })
-const assistant = (seq, step, total, usageData = { inputTokens: total, outputTokens: 0, totalTokens: total }) => ({
+const assistant = (seq, step, total, usageData = { inputTokens: total, outputTokens: 0, totalTokens: total }, turn = 1) => ({
   type: 'assistant/message',
   seq,
   data: {
-    turn: 1,
+    turn,
     step,
     message: { source: { provider: 'test', model: 'priced-model' } },
     usage: usageData,
@@ -79,6 +91,10 @@ assert.equal(state.pending.length, 1, 'request trigger should be pending')
 assert.equal(state.triggers[0].details.types[0], 'request')
 assert.equal(state.triggers[0].details.cost.currency, 'CNY')
 assert.ok(Math.abs(state.triggers[0].details.cost.amount - 0.62) < 1e-12)
+assert.equal(state.turnUsage.totalTokens, 405000)
+assert.ok(Math.abs(state.triggers[0].details.answer.cost.amount - 0.62) < 1e-12)
+assert.equal(state.triggers[0].details.turnBefore.totalTokens, 0)
+assert.equal(state.triggers[0].details.conversion.source, 'turn-current')
 assert.match(state.triggers[0].behavior, /主要消耗行为：用户消息/)
 assert.match(state.triggers[0].behavior, /估算费用/)
 assert.match(state.triggers[0].purpose, /暂停/)
@@ -103,7 +119,7 @@ assert.equal(state.allowStreak, 2)
 foldEvent(state, { type: 'turn/start', seq: 8, data: { turn: 2 } }, baseConfig, 3000)
 assert.equal(state.allowStreak, 0)
 foldEvent(state, { type: 'user/message', seq: 9, data: {} }, baseConfig, 3000)
-foldEvent(state, assistant(10, 1, 250000, usage(240000, 10000, 250000)), baseConfig, 3000)
+foldEvent(state, assistant(10, 1, 250000, usage(240000, 10000, 250000), 2), baseConfig, 3000)
 assert.equal(state.pending.length, 1)
 assert.equal(state.triggers[2].details.multiplier, 1)
 assert.equal(state.triggers[2].details.thresholds.request, 200000)
@@ -113,11 +129,7 @@ assert.equal(state.pending.length, 1)
 const gateProject = mkdtempSync(path.join(os.tmpdir(), 'token-guard-gate-'))
 const handlers = new Map()
 const calls = { userQuestions: 0, approval: 0 }
-const answers = [
-  { answers: [{ id: 'token-guard-pause', selected: ['Allow once'] }] },
-  { answers: [{ id: 'token-guard-pause', selected: ['Allow once'] }] },
-  { answers: [{ id: 'token-guard-pause', selected: ['Stop turn'] }] },
-]
+const actions = ['allow', 'custom:0.001', 'stop']
 const ctx = {
   on(name, fn) {
     const list = handlers.get(name) || []
@@ -131,10 +143,18 @@ const ctx = {
         async ask(request) {
           calls.userQuestions += 1
           const question = request.questions[0]
-          assert.equal(question.intent.kind, 'approval')
-          assert.deepEqual(question.options.map((option) => option.label), [question.intent.approve, question.intent.reject])
+          assert.equal(question.intent, undefined)
+          assert.equal(question.options.length, 2)
+          assert.match(question.question, /金额/)
           assert.equal(request.agent.id, 'gate-session')
-          return answers.shift() || { answers: [] }
+          const action = actions.shift()
+          if (!action) return { answers: [] }
+          if (action === 'allow') return { answers: [{ id: question.id, selected: [question.options[0].label] }] }
+          if (action === 'stop') return { answers: [{ id: question.id, selected: [question.options[1].label] }] }
+          if (action.startsWith('custom:')) {
+            return { answers: [{ id: question.id, selected: [], custom: action.slice('custom:'.length) }] }
+          }
+          return { answers: [] }
         },
       }
     }
@@ -168,6 +188,7 @@ const preStep = async (signal = new AbortController().signal) => {
   const handler = handlers.get('agent/pre-step')[0]
   return handler({ agent: { id: 'gate-session' }, signal, messages: [], turn: 1, step: 99, modelSelection: {} }, async () => ({ kind: 'enter', messages: [] }))
 }
+const gateFile = path.join(gateProject, gateConfig.dataDir, 'sessions', 'gate-session.json')
 emit('turn/start', { turn: 1 })
 emit('user/message', {})
 emit('assistant/message', { turn: 1, step: 1, message: { source: { provider: 'test', model: 'priced-model' } }, usage: usage(200, 10, 210) })
@@ -175,28 +196,44 @@ let decision = await preStep()
 assert.equal(decision.kind, 'enter', 'allow must keep the agent thinking')
 assert.equal(calls.userQuestions, 1)
 assert.equal(calls.approval, 0)
-assert.equal(answers.length, 2)
+let gateState = JSON.parse(readFileSync(gateFile, 'utf8'))
+assert.equal(gateState.allowStreak, 1)
+assert.equal(gateState.customThreshold, null)
 emit('assistant/message', { turn: 1, step: 2, message: { source: { provider: 'test', model: 'priced-model' } }, usage: usage(450, 0, 450) })
 decision = await preStep()
 assert.equal(decision.kind, 'enter')
 assert.equal(calls.userQuestions, 2)
 assert.equal(calls.approval, 0)
-const gateFile = path.join(gateProject, gateConfig.dataDir, 'sessions', 'gate-session.json')
-const gateState = JSON.parse(readFileSync(gateFile, 'utf8'))
-assert.equal(gateState.allowStreak, 2)
-assert.equal(gateState.triggers[1].details.thresholds.request, 200)
+gateState = JSON.parse(readFileSync(gateFile, 'utf8'))
+assert.equal(gateState.allowStreak, 0)
+assert.equal(gateState.customThreshold.tokens, 477)
+assert.equal(gateState.customThreshold.amount, 0.001)
+assert.equal(gateState.turnBaseline, gateState.turnTotal)
+assert.equal(gateState.sessionBaseline, gateState.totals.totalTokens)
+assert.equal(gateState.triggers[1].details.conversion.source, 'turn-pre-trigger')
+assert.ok(Math.abs(gateState.triggers[1].details.conversion.tokensPerCurrency - 210 / 0.00044) < 1e-6)
 assert.equal(gateState.triggers[1].decisionSource, 'user-questions')
 assert.equal(gateState.triggers[1].decision, 'allowed-once')
-emit('turn/start', { turn: 2 })
-emit('user/message', {})
-emit('assistant/message', { turn: 2, step: 1, message: { source: { provider: 'test', model: 'priced-model' } }, usage: usage(150, 0, 150) })
+assert.match(gateState.triggers[1].behavior, /用户设置新阈值/)
+emit('assistant/message', { turn: 1, step: 3, message: { source: { provider: 'test', model: 'priced-model' } }, usage: usage(500, 0, 500) })
 decision = await preStep()
 assert.equal(decision.kind, 'reject', 'a rejected question ends the turn')
 assert.equal(calls.userQuestions, 3)
 assert.equal(calls.approval, 0)
 const afterDeny = JSON.parse(readFileSync(gateFile, 'utf8'))
 assert.equal(afterDeny.allowStreak, 0)
-assert.equal(afterDeny.triggers.at(-1).details.multiplier, 1)
+assert.equal(afterDeny.customThreshold.tokens, 477)
+assert.deepEqual(afterDeny.triggers[2].details.baseThresholds, { request: 477, turn: 477, session: 477 })
+assert.deepEqual(afterDeny.triggers[2].details.thresholds, { request: 477, turn: 477, session: 477 })
+assert.equal(afterDeny.triggers[2].details.multiplier, 1)
+emit('turn/start', { turn: 2 })
+emit('user/message', {})
+emit('assistant/message', { turn: 2, step: 1, message: { source: { provider: 'test', model: 'priced-model' } }, usage: usage(150, 0, 150) })
+const resetState = JSON.parse(readFileSync(gateFile, 'utf8'))
+assert.equal(resetState.customThreshold, null)
+assert.equal(resetState.allowStreak, 0)
+assert.deepEqual(resetState.triggers[3].details.baseThresholds, { request: 100, turn: 100000, session: 1000000 })
+assert.equal(resetState.triggers[3].details.thresholds.request, 100)
 
 // 4. Report output: token chart, cost chart, model costs, currency conversion and unpriced calls.
 const project = mkdtempSync(path.join(os.tmpdir(), 'token-guard-report-'))
@@ -213,6 +250,8 @@ assert.match(html, /最消耗 token 行为/)
 assert.match(html, /费用换算/)
 assert.match(html, /最花钱行为/)
 assert.match(html, /按模型费用/)
+assert.match(html, /每次提问\/回答费用/)
+assert.match(html, /消耗显示/)
 assert.match(html, /未配置价格/)
 assert.match(html, /触发目的/)
 assert.match(html, /userQuestions/)
@@ -227,4 +266,12 @@ assert.ok(result.report.costs.display.some((entry) => entry.currency === 'CNY'))
 assert.ok(result.report.costs.display.some((entry) => entry.currency === 'USD'))
 assert.equal(result.report.models.length, 2)
 assert.ok(result.report.costs.byCurrency.CNY > 0)
+assert.equal(result.report.turns.length, 2)
+assert.equal(result.report.turns[0].sessionId, state.sessionId)
+assert.equal(result.report.turns[0].totalTokens, 805000)
+assert.equal(result.report.turns[0].calls, 3)
+assert.equal(result.report.turns[0].unpricedCalls, 1)
+assert.ok(Math.abs(result.report.turns[0].cost - 1.52) < 1e-9)
+assert.equal(result.report.turns[1].totalTokens, 250000)
+assert.ok(Math.abs(result.report.turns[1].cost - 0.52) < 1e-9)
 console.log('token-guard smoke: ok', result.paths.html)

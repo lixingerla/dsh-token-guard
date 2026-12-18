@@ -8,10 +8,11 @@ Install this directory as a local bundle: **Plugins** → **Add plugin** (or use
 
 ## Trigger behavior and purpose
 
-- **Trigger behavior**: a single request, the cumulative consumption of one turn, or the cumulative consumption of one session exceeds its threshold. The confirmation page shows the concrete numbers, current threshold multiplier, most consuming behavior and purpose; the same text is stored in the trigger log and report.
-- **Trigger purpose**: stop runaway token consumption. The agent's next reasoning step is held in `agent/pre-step`; the userQuestions approval-style page opens. Only an explicit allow resumes that step. Reject, cancel, a closed page or an unavailable answerer ends the turn.
+- **Trigger behavior**: a single request, the cumulative consumption of one turn, or the cumulative consumption of one session exceeds its threshold. The confirmation card shows the concrete numbers, current multiplier, most consuming behavior, cost of the last answer, cost accumulated in the current turn since the user's request before the trigger, and purpose; the same data is stored in the trigger log and report.
+- **Trigger purpose**: stop runaway token consumption. The agent's next reasoning step is held in `agent/pre-step`; the userQuestions question card opens. Only an explicit allow resumes that step. Reject, cancel, a closed page or an unavailable answerer ends the turn.
 - **Full permissions still trigger**: the main-session gate uses `ctx.userQuestions.ask`, not `ctx.approval`, so approval policy `never` / full access does not suppress the page. Subagents cannot call `userQuestions.ask` directly; they fall back to `ctx.approval`, which fails closed under `never`.
 - **Escalation**: every consecutive allow multiplies the next trigger threshold by 2 (request, turn and session thresholds). For example, after two allows the next trigger uses 4× the base thresholds. Reject/cancel/unavailable resets the streak, and a new task (`turn/start`) resets it to the defaults.
+- **Custom amount input**: the warning card also accepts an amount (default display currency, optional currency code such as `50 USD`). Submitting an amount allows this step and converts the amount into a token threshold using the pre-trigger consumption ratio, as described below.
 - On first activation, history is read for accounting and charts but does not retroactively pause an open turn; counting toward a gate starts from the current totals. A plugin reload keeps persisted baselines, streak and pending gate.
 - No administrator privileges are requested and no data is sent elsewhere.
 
@@ -19,9 +20,9 @@ Install this directory as a local bundle: **Plugins** → **Add plugin** (or use
 
 | Config | Default | Meaning |
 |---|---:|---|
-| `requestTokenThreshold` | 200000 | One model call's `usage.totalTokens` |
-| `turnTokenThreshold` | 500000 | Token increase within one turn after the last allowed gate |
-| `sessionTokenThreshold` | 5000000 | Token increase in one session after the last allowed gate |
+| `requestTokenThreshold` | 1000000 | One model call's `usage.totalTokens` |
+| `turnTokenThreshold` | 2500000 | Token increase within one turn after the last allowed gate |
+| `sessionTokenThreshold` | 25000000 | Token increase in one session after the last allowed gate |
 | `dataDir` | `.dsh-token-guard` | Store and report directory inside the session project |
 | `pricing` | built-in reference table | Per-model prices per 1,000,000 tokens |
 | `pricingCurrency` | `CNY` | Currency for price entries that omit `currency` |
@@ -35,9 +36,9 @@ Example override for a model:
 - id: token-guard
   name: '@local/dsh-token-guard'
   config:
-    requestTokenThreshold: 200000
-    turnTokenThreshold: 500000
-    sessionTokenThreshold: 5000000
+    requestTokenThreshold: 1000000
+    turnTokenThreshold: 2500000
+    sessionTokenThreshold: 25000000
     displayCurrencies: [CNY, USD, EUR, JPY]
     fxBaseCurrency: USD
     fxRates:
@@ -64,15 +65,27 @@ Pricing keys may be `provider/model`, `model`, `provider/*` or `*`; the first ma
 
 Cost formula: `(inputTokens × input + cacheReadTokens × cacheRead + cacheWriteTokens × cacheWrite + outputTokens × output) / 1,000,000`. Currency conversion: `amount[target] = amount[source] / fxRates[source] × fxRates[target]`.
 
+## Cost display and amount-based threshold
+
+- The warning card shows cost in the primary display currency: the last model answer, the current turn before this trigger (since the user's request, including elapsed time when known), the current turn including the triggering answer, and the session total. The report has a per-turn table for each user request/answer.
+- If the user enters an amount and submits it, the card treats it as an allow and sets a custom threshold for the current task. The threshold token count is:
+
+  `tokens = amount in primary currency × pricedTokens / estimatedCost`
+
+  The ratio prefers the current turn's usage before this trigger; if that has no priced history, it falls back to the pre-trigger session history, then to the trigger-inclusive cumulative ratio. The card always displays the ratio and its source.
+- All three thresholds (request, turn, session) are set to that token count. The consecutive-allow multiplier resets to 1 (no multiplier), the turn/session baselines restart at the current consumption, and the custom threshold applies for the rest of the current task. A new task (`turn/start`) restores the configured defaults.
+- Unpriced models are excluded from the ratio and flagged. If no priced usage exists, the card says conversion is unavailable and asks the user to choose allow or stop. An invalid amount re-prompts up to three times; skipping or closing never grants permission.
+- Selecting "允许一次 / Allow once" keeps the current thresholds and continues once. Selecting "停止本轮 / Stop turn" ends the turn. The fallback `ctx.approval` page used by subagents does not support the amount input.
+
 ## Output
 
 After each turn and when a session is disposed, the bundle writes in `<project>/.dsh-token-guard/`:
 
-- `token-report.html` — human report with token and cost charts, currency conversion, per-model costs, trigger records and top steps.
+- `token-report.html` — human report with token and cost charts, currency conversion, per-model costs, per-turn request/answer costs, trigger records and top steps.
 - `token-report.svg` — top token-consuming behaviors.
 - `cost-report.svg` — top cost behaviors.
 - `token-report.md` — compact text summary.
-- `token-report.json` — aggregate tokens, costs, models, pricing/FX snapshot and triggers.
+- `token-report.json` — aggregate tokens, costs, models, per-turn costs, pricing/FX snapshot and triggers.
 - `sessions/*.json` — per-session incremental state, model token totals and trigger log.
 
 Manual regeneration: `node token-guard/scripts/report.mjs <project-dir>`.
