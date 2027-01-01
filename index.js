@@ -24,6 +24,8 @@ export const DEFAULT_PRICING = {
 export const DEFAULT_FX_RATES = { USD: 1, CNY: 7.1, EUR: 0.92, JPY: 155, GBP: 0.79, HKD: 7.8 }
 
 export const DEFAULT_CONFIG = {
+  alertAmount: 0.5,
+  alertCurrency: 'CNY',
   requestTokenThreshold: 1000000,
   turnTokenThreshold: 2500000,
   sessionTokenThreshold: 25000000,
@@ -141,6 +143,9 @@ function mergePricing(userPricing, defaultCurrency) {
 export function normalizeConfig(raw) {
   const input = raw && typeof raw === 'object' ? raw : {}
   const config = { ...DEFAULT_CONFIG, ...(raw && typeof raw === 'object' ? raw : {}) }
+  const alertAmount = nonNeg(input.alertAmount)
+  config.alertAmount = alertAmount === undefined ? DEFAULT_CONFIG.alertAmount : alertAmount
+  config.alertCurrency = String(input.alertCurrency || DEFAULT_CONFIG.alertCurrency).trim().toUpperCase() || DEFAULT_CONFIG.alertCurrency
   for (const key of ['requestTokenThreshold', 'turnTokenThreshold', 'sessionTokenThreshold']) {
     if (!(Number.isFinite(config[key]) && config[key] > 0)) config[key] = DEFAULT_CONFIG[key]
   }
@@ -265,32 +270,53 @@ export function parseAmountInput(text, config) {
   if (!(Number.isFinite(amount) && amount > 0)) return null
   const primaryCurrency = config?.displayCurrencies?.[0] || 'CNY'
   const currency = String(match[2] || primaryCurrency).toUpperCase()
-  if (currency === primaryCurrency) return { amount, currency, primaryAmount: amount }
-  if (!(finite(config?.fxRates?.[currency]) > 0)) return null
-  const converted = convertCosts({ [currency]: amount }, primaryCurrency, config)
+  return amountToPrimary(amount, currency, config)
+}
+
+function amountToPrimary(amount, currency, config) {
+  if (!(Number.isFinite(amount) && amount > 0)) return null
+  const primaryCurrency = config?.displayCurrencies?.[0] || 'CNY'
+  const code = String(currency || primaryCurrency).trim().toUpperCase()
+  if (code === primaryCurrency) return { amount, currency: code, primaryAmount: amount }
+  if (!(finite(config?.fxRates?.[code]) > 0)) return null
+  const converted = convertCosts({ [code]: amount }, primaryCurrency, config)
   if (!converted.complete) return null
-  return { amount, currency, primaryAmount: converted.amount }
+  return { amount, currency: code, primaryAmount: converted.amount }
 }
 
-function formatConversionRate(conversion) {
-  if (!conversion || !(conversion.tokensPerCurrency > 0)) return '不可用'
-  const rate = conversion.tokensPerCurrency
-  const text = rate >= 1 ? fmt(rate) : rate.toFixed(4)
-  return `1 ${conversion.currency} ≈ ${text} tokens`
-}
-
-function conversionSourceLabel(source, lang = 'zh') {
-  const labels = {
-    'turn-pre-trigger': ['本轮触发前（自用户本次提问以来）', 'turn before trigger (since the user prompt)'],
-    'session-pre-trigger': ['会话历史触发前', 'session history before trigger'],
-    'turn-current': ['本轮当前累计', 'current turn'],
-    'session-current': ['会话当前累计', 'current session'],
-    'trigger-inclusive': ['本次触发累计', 'this trigger'],
-    unavailable: ['不可用', 'unavailable'],
+function configuredAlert(config) {
+  const amount = nonNeg(config?.alertAmount)
+  if (!(amount > 0)) return null
+  const primaryCurrency = config?.displayCurrencies?.[0] || 'CNY'
+  return {
+    ...amountToPrimary(amount, config?.alertCurrency || primaryCurrency, config),
+    primaryCurrency,
   }
-  const entry = labels[source]
-  if (!entry) return source
-  return lang === 'en' ? entry[1] : entry[0]
+}
+
+function activeAlertThreshold(state, config) {
+  const primaryCurrency = config?.displayCurrencies?.[0] || 'CNY'
+  const custom = state?.customThreshold
+  if (custom && finite(custom.primaryAmount) > 0) {
+    return {
+      source: 'custom-amount',
+      amount: finite(custom.amount),
+      currency: String(custom.currency || primaryCurrency).toUpperCase(),
+      primaryAmount: finite(custom.primaryAmount),
+      primaryCurrency: String(custom.primaryCurrency || primaryCurrency).toUpperCase(),
+    }
+  }
+  const alert = configuredAlert(config)
+  if (!alert) return null
+  return { source: 'alert-amount', ...alert }
+}
+
+function alertConfigKey(config) {
+  return JSON.stringify([
+    'turn-actual-cost-v1',
+    nonNeg(config?.alertAmount) ?? 0,
+    String(config?.alertCurrency || config?.displayCurrencies?.[0] || 'CNY').toUpperCase(),
+  ])
 }
 
 function formatCostSnapshot(cost) {
@@ -347,6 +373,8 @@ export function createState(sessionId, cwd, now = Date.now()) {
     turnOpen: false,
     turnTotal: 0,
     turnBaseline: 0,
+    turnCost: 0,
+    turnCostBaseline: 0,
     sessionBaseline: 0,
     suppressTurn: null,
     turnUsage: emptyBucket(),
@@ -361,6 +389,7 @@ export function createState(sessionId, cwd, now = Date.now()) {
     modelVersion: MODEL_VERSION,
     allowStreak: 0,
     customThreshold: null,
+    alertConfigKey: null,
   }
 }
 
@@ -378,27 +407,35 @@ function topBehavior(byBehavior) {
 
 function triggerBehaviorText(types, details, config) {
   const parts = []
-  if (types.includes('request')) parts.push(`单次模型调用 ${fmt(details.requestTokens)} tokens（阈值 ${fmt(details.thresholds.request)}）`)
-  if (types.includes('turn')) parts.push(`本轮累计 ${fmt(details.turnTotal)} tokens（自上次放行后新增 ${fmt(details.turnIncrease)}，阈值 ${fmt(details.thresholds.turn)}）`)
-  if (types.includes('session')) parts.push(`会话累计 ${fmt(details.sessionTotal)} tokens（自上次放行后新增 ${fmt(details.sessionIncrease)}，阈值 ${fmt(details.thresholds.session)}）`)
+  const alert = details.alertThreshold
+  if (alert) {
+    const label = details.thresholdSource === 'custom-amount' ? '用户设置的警报金额' : '默认警报金额'
+    const converted = alert.currency === alert.primaryCurrency
+      ? ''
+      : `（${formatMoney(alert.primaryAmount, alert.primaryCurrency)}）`
+    const multiplied = details.multiplier > 1 ? ` × ${details.multiplier}` : ''
+    parts.push(`本次提问后的实际估算费用 ${formatConversionCost(details.turn?.cost)}；自上次放行后新增 ${formatMoney(details.turnCostIncrease, alert.primaryCurrency)}，达到${label} ${formatMoney(alert.amount, alert.currency)}${converted}${multiplied}`)
+  }
+  parts.push('只在本次提问后的实际费用达到警报金额时提示，单次调用和会话累计不触发')
   parts.push(`主要消耗行为：${details.topBehavior || '暂无数据'}（${fmt(details.topBehaviorTokens)} tokens）`)
   if (details.multiplier > 1) parts.push(`连续允许 ${details.allowStreak} 次后，本次阈值已放大 ${details.multiplier} 倍`)
-  if (details.cost && details.cost.amount > 0) {
-    parts.push(`估算费用（会话累计）：${formatMoney(details.cost.amount, details.cost.currency)}${details.cost.complete ? '' : '（部分汇率缺失）'}`)
-  }
   return parts.join('；')
 }
 
 function triggerBehaviorTextEn(types, details, config) {
   const parts = []
-  if (types.includes('request')) parts.push(`single request ${fmt(details.requestTokens)} tokens (threshold ${fmt(details.thresholds.request)})`)
-  if (types.includes('turn')) parts.push(`turn total ${fmt(details.turnTotal)} tokens (${fmt(details.turnIncrease)} since last allow, threshold ${fmt(details.thresholds.turn)})`)
-  if (types.includes('session')) parts.push(`session total ${fmt(details.sessionTotal)} tokens (${fmt(details.sessionIncrease)} since last allow, threshold ${fmt(details.thresholds.session)})`)
+  const alert = details.alertThreshold
+  if (alert) {
+    const label = details.thresholdSource === 'custom-amount' ? 'user-set alert amount' : 'default alert amount'
+    const converted = alert.currency === alert.primaryCurrency
+      ? ''
+      : ` (${formatMoney(alert.primaryAmount, alert.primaryCurrency)})`
+    const multiplied = details.multiplier > 1 ? ` x ${details.multiplier}` : ''
+    parts.push(`actual estimated cost for this question: ${formatConversionCost(details.turn?.cost)}; additional since last allow: ${formatMoney(details.turnCostIncrease, alert.primaryCurrency)}, reaching ${label} ${formatMoney(alert.amount, alert.currency)}${converted}${multiplied}`)
+  }
+  parts.push('only the actual cost of the current question triggers; single requests and session totals do not trigger')
   parts.push(`top behavior: ${details.topBehavior || 'none'} (${fmt(details.topBehaviorTokens)} tokens)`)
   if (details.multiplier > 1) parts.push(`after ${details.allowStreak} consecutive allows the threshold is multiplied by ${details.multiplier}`)
-  if (details.cost && details.cost.amount > 0) {
-    parts.push(`estimated session cost: ${formatMoney(details.cost.amount, details.cost.currency)}${details.cost.complete ? '' : ' (partial FX rates)'}`)
-  }
   return parts.join('; ')
 }
 
@@ -409,46 +446,27 @@ function evaluateTriggers(state, event, usage, config, now, preSnapshots = null)
     const t = state.triggers.find((x) => x.id === id)
     for (const type of t?.details?.types || []) pendingTypes.add(type)
   }
-  const checks = []
   const multiplier = 2 ** Math.max(0, finite(state.allowStreak))
-  const customTokens = finite(state.customThreshold?.tokens)
-  const baseThresholds = customTokens > 0
-    ? { request: customTokens, turn: customTokens, session: customTokens }
-    : {
-        request: config.requestTokenThreshold,
-        turn: config.turnTokenThreshold,
-        session: config.sessionTokenThreshold,
-      }
-  const thresholds = {
-    request: baseThresholds.request * multiplier,
-    turn: baseThresholds.turn * multiplier,
-    session: baseThresholds.session * multiplier,
-  }
-  if (usage.totalTokens >= thresholds.request) checks.push('request')
-  if (state.turnTotal - state.turnBaseline >= thresholds.turn) checks.push('turn')
-  if (state.totals.totalTokens - state.sessionBaseline >= thresholds.session) checks.push('session')
+  const turnNow = conversionSnapshot(state.turnUsage.totalTokens, state.turnUsage.models, config, 'turn-current')
+  state.turnCost = turnNow.cost
+  const preTurn = preSnapshots?.turn || null
+  const alert = activeAlertThreshold(state, config)
+  if (!alert) return
+  const primaryCurrency = alert.primaryCurrency
+  const threshold = alert.primaryAmount * multiplier
+  const turnCostBaseline = Math.max(0, finite(state.turnCostBaseline))
+  const turnCostIncrease = Math.max(0, turnNow.cost - turnCostBaseline)
+  const checks = turnCostIncrease >= threshold ? ['turn'] : []
   const types = checks.filter((type) => !pendingTypes.has(type))
   if (types.length === 0) return
 
   const top = topBehavior(state.byBehavior)
-  const primaryCurrency = config.displayCurrencies?.[0] || 'CNY'
   const totalCost = costsFromModels(state.totals.models, config)
   const convertedCost = convertCosts(totalCost.byCurrency, primaryCurrency, config)
   const lastStep = state.steps[state.steps.length - 1]
   const answerCost = lastStep
     ? stepCostSummary(usage, lastStep.provider, lastStep.model, config)
     : { priced: false, currency: primaryCurrency, amount: 0, complete: false }
-  const turnNow = conversionSnapshot(state.turnUsage.totalTokens, state.turnUsage.models, config, 'turn-current')
-  const sessionNow = conversionSnapshot(state.totals.totalTokens, state.totals.models, config, 'session-current')
-  const preTurn = preSnapshots?.turn || null
-  const preSession = preSnapshots?.session || null
-  const conversion = preTurn && preTurn.tokensPerCurrency > 0
-    ? preTurn
-    : preSession && preSession.tokensPerCurrency > 0
-      ? preSession
-      : turnNow.tokensPerCurrency > 0
-        ? turnNow
-        : sessionNow
   const eventTime = finite(event?.time) || now
   const elapsedMs = state.turnStartedAt ? Math.max(0, eventTime - state.turnStartedAt) : null
   const details = {
@@ -460,8 +478,17 @@ function evaluateTriggers(state, event, usage, config, now, preSnapshots = null)
     sessionIncrease: Math.max(0, state.totals.totalTokens - state.sessionBaseline),
     turnBaseline: state.turnBaseline,
     sessionBaseline: state.sessionBaseline,
-    thresholds,
-    baseThresholds,
+    thresholds: { turn: threshold, currency: primaryCurrency },
+    baseThresholds: { turn: alert.primaryAmount, currency: primaryCurrency },
+    thresholdSource: alert.source,
+    alertThreshold: {
+      amount: alert.amount,
+      currency: alert.currency,
+      primaryAmount: alert.primaryAmount,
+      primaryCurrency,
+    },
+    turnCostBaseline,
+    turnCostIncrease,
     multiplier,
     allowStreak: finite(state.allowStreak),
     topBehavior: top.label,
@@ -493,10 +520,9 @@ function evaluateTriggers(state, event, usage, config, now, preSnapshots = null)
       unpricedCalls: 0,
       unpricedTokens: 0,
     },
-    conversion,
+    conversion: preTurn && preTurn.tokensPerCurrency > 0 ? preTurn : turnNow,
     customThreshold: state.customThreshold
       ? {
-          tokens: state.customThreshold.tokens,
           amount: state.customThreshold.amount,
           currency: state.customThreshold.currency,
           primaryAmount: state.customThreshold.primaryAmount,
@@ -541,6 +567,8 @@ export function foldEvent(state, event, config = DEFAULT_CONFIG, now = Date.now(
     state.turn = finite(data.turn) || state.turn
     state.turnTotal = 0
     state.turnBaseline = 0
+    state.turnCost = 0
+    state.turnCostBaseline = 0
     state.turnOpen = true
     state.suppressTurn = null
     state.pendingTools = []
@@ -608,6 +636,7 @@ export function finalizeApproval(state, outcome, now = Date.now()) {
     if (outcome === 'allowed-once') {
       if (trigger.details.types.includes('turn')) state.turnBaseline = Math.max(state.turnBaseline, state.turnTotal)
       if (trigger.details.types.includes('session')) state.sessionBaseline = Math.max(state.sessionBaseline, state.totals.totalTokens)
+      state.turnCostBaseline = Math.max(0, finite(state.turnCost))
     }
   }
   if (decided.length > 0) {
@@ -634,7 +663,7 @@ function saveState(state, config) {
   renameSync(tmp, file)
 }
 
-function hydrateLoaded(raw, sessionId, cwd) {
+function hydrateLoaded(raw, sessionId, cwd, config = null) {
   const base = createState(sessionId, cwd, finite(raw?.createdAt) || Date.now())
   const state = { ...base, ...raw, version: VERSION, sessionId, cwd }
   state.totals = { ...emptyBucket(), ...(raw?.totals || {}) }
@@ -662,6 +691,23 @@ function hydrateLoaded(raw, sessionId, cwd) {
     if (times.length > 0) state.turnStartedAt = Math.min(...times)
   }
   state.customThreshold = raw?.customThreshold && typeof raw.customThreshold === 'object' ? raw.customThreshold : null
+  const configKey = config ? alertConfigKey(config) : null
+  const migrated = Boolean(configKey && raw?.alertConfigKey !== configKey)
+  if (migrated) {
+    state.customThreshold = null
+    state.allowStreak = 0
+    state.turnCostBaseline = 0
+    state.pending = []
+    const now = Date.now()
+    for (const trigger of state.triggers) {
+      if (trigger && trigger.decision === null) {
+        trigger.decision = 'superseded'
+        trigger.decisionAt = now
+        trigger.decisionSource = 'rule-migration'
+      }
+    }
+  }
+  state.alertConfigKey = configKey || raw?.alertConfigKey || null
   return state
 }
 
@@ -957,6 +1003,9 @@ export function generateReport(cwd, rawConfig = DEFAULT_CONFIG, now = Date.now()
     </tr>`
   }).join('') : `<tr><td colspan="5">暂无轮次数据 / No turn data yet</td></tr>`
   const fxSummary = Object.entries(config.fxRates).map(([currency, rate]) => `${currency} ${rate}`).join(' · ')
+  const alertRuleZh = finite(config.alertAmount) > 0
+    ? `默认警报金额 ${formatMoney(config.alertAmount, config.alertCurrency)}。只按每次提问后的实际估算费用触发：同一轮中自上次放行后新增的实际费用达到该金额（连续允许后按倍数放大）时，才在下一步思考前询问。单次模型调用和会话累计不触发；新一轮提问恢复默认金额。`
+    : '默认警报金额已关闭，不会自动触发警报。'
   const timeText = new Date(now).toLocaleString('zh-CN', { hour12: false })
   const svg = renderBarChart(byBehavior)
   const costSvg = renderCostBarChart(costEntries, primaryCurrency, {
@@ -1036,13 +1085,13 @@ ${unpricedNote ? `<p class="note">${escapeHtml(unpricedNote)}</p>` : ''}
 <div class="panel"><table><thead><tr><th>会话 / Session</th><th>调用 / Calls</th><th>Token</th><th>步骤 / Steps</th><th>触发 / Triggers</th></tr></thead><tbody>${sessionRows}</tbody></table></div>
 <h2>触发规则与方法 / Rules and method</h2>
 <div class="panel note">
-<p><strong>触发行为：</strong>单次模型调用 ≥ ${fmt(config.requestTokenThreshold)} tokens；同一轮自上次放行后新增 ≥ ${fmt(config.turnTokenThreshold)} tokens；同一会话自上次放行后新增 ≥ ${fmt(config.sessionTokenThreshold)} tokens。触发时记录具体数值、阈值与主要消耗行为。连续允许后，下一次阈值按 2 × 当前倍数放大；新一轮任务（turn/start）恢复默认值。</p>
+<p><strong>触发行为：</strong>${escapeHtml(alertRuleZh)}警报窗口中手动输入的金额优先于默认金额，只作用于当前任务。未配置价格的调用不计入费用，不会被估算为达到阈值。原单次/单轮/单会话固定 token 阈值仅为兼容保留，不再参与触发判断。触发时记录本轮实际费用、警报金额、连续允许倍数与主要消耗行为。</p>
 <p><strong>触发目的：</strong>${escapeHtml(PURPOSE)} 触发点在下一步思考前（agent/pre-step），用户允许一次才放行；拒绝、取消或无授权界面则终止该轮。确认页面不依赖审批策略，即使审批策略为 never 也会弹出；不会请求管理员权限，也不发送任何数据。</p>
 <p><strong>归因：</strong>用户消息后的调用记为“用户消息”；工具结果后的调用记为“工具: 名称”（并行工具用 + 连接）；没有新用户/工具输入的连续调用记为“模型续写”。数据来自会话日志中 assistant/message 的 usage。总消耗以 provider 的 totalTokens 优先，否则 input + output；该总数包含缓存读取 token。</p>
 <p><strong>计费：</strong>费用 =（inputTokens × input 单价 + cacheReadTokens × cacheRead 单价 + cacheWriteTokens × cacheWrite 单价 + outputTokens × output 单价）÷ 1,000,000；reasoning tokens 已包含在输出中，不重复计费。单价来自配置中的模型价格表，未配置价格的调用不会被猜价，单独列为未计价。默认价格是参考值，请按使用的模型和服务商更新。</p>
 <p><strong>汇率：</strong>金额按配置的汇率换算：目标金额 = 原金额 ÷ fxRates[原币种] × fxRates[目标币种]。当前参考汇率（每 1 ${escapeHtml(config.fxBaseCurrency)}）：${escapeHtml(fxSummary)}。默认汇率为参考值，可修改。</p>
-<p><strong>消耗显示：</strong>警报窗口显示本次模型回答的费用、本轮自用户本次提问以来至触发前的累计费用、本轮含本次回答的累计费用与会话累计费用；报告按轮次列出每次提问/回答的费用。</p>
-<p><strong>自定义阈值：</strong>警报窗口可输入新的告警金额（默认主币种，可带已配置的币种代码）。系统按触发前的消耗比把金额换算为 token，统一设为当前任务的单次/单轮/单会话阈值，并将连续允许倍数重置、以当前消耗为新起点；选择“允许一次”保持原阈值，选择“停止本轮”终止当前轮次。新任务（turn/start）恢复默认阈值。</p>
+<p><strong>消耗显示：</strong>警报窗口显示本次模型回答的费用、本轮自用户本次提问以来至触发前的累计费用，以及本轮含本次回答的累计费用；报告按轮次列出每次提问/回答的费用。</p>
+<p><strong>自定义阈值：</strong>警报窗口可输入新的告警金额（默认主币种，可带已配置的币种代码）。系统把该金额设为当前任务的警报金额，并将连续允许倍数重置、以当前实际消耗为新起点；之后同一轮新增实际费用达到该金额（按倍数放大）时才再次提示。选择“允许一次”会保留当前警报金额并放行本次，按倍数放大后续阈值；选择“停止本轮”终止当前轮次。新任务（turn/start）恢复默认金额。</p>
 <p><strong>限制：</strong>暂停发生在下一步思考前，不会中止正在流式生成的模型调用；首次启用时历史消耗只入账、不追溯弹窗；主会话通过 userQuestions 弹出确认页，不依赖 approval policy（开启完全权限/never 仍会弹出）；金额自定义只在 userQuestions 确认页可用，子智能体回退到 approval 时不支持金额输入；子智能体在 approval policy 为 never 时会被安全拒绝。</p>
 </div>
 <p class="note">原始数据：${escapeHtml(path.join(path.resolve(cwd, config.dataDir), 'sessions'))} · 最消耗行为：${escapeHtml(top.label || '暂无')}（${fmt(top.tokens)} tokens） · 最花钱行为：${escapeHtml(topCost.label || '暂无')}（${escapeHtml(formatMoney(topCost.amount || 0, primaryCurrency))}）</p>
@@ -1106,9 +1155,9 @@ ${triggers.length ? triggers.map((t) => `### ${new Date(t.time || 0).toLocaleStr
 
 ## 触发规则
 
-单次调用 ≥ ${fmt(config.requestTokenThreshold)}；单轮自上次放行后新增 ≥ ${fmt(config.turnTokenThreshold)}；单会话自上次放行后新增 ≥ ${fmt(config.sessionTokenThreshold)}。触发后暂停下一步思考，用户允许才继续。连续允许后，下一次阈值翻倍；新一轮任务恢复默认值。
+${alertRuleZh}警报窗口中手动输入的金额优先于默认金额，只作用于当前任务。未配置价格的调用不计入费用，不会被估算为达到阈值。原单次/单轮/单会话固定 token 阈值仅为兼容保留，不再参与触发判断。触发后暂停下一步思考，用户允许才继续；连续允许后，下一次阈值按倍数放大。
 
-警报窗口会显示本次模型回答费用、本轮自用户本次提问以来至触发前的累计费用以及会话累计费用。输入新的告警金额并按触发前消耗比换算后，当前任务的单次/单轮/单会话阈值会统一设为该 token 数，连续允许倍数重置，并以当前消耗为新起点；新任务恢复默认值。
+警报窗口会显示本次模型回答费用、本轮自用户本次提问以来至触发前的累计费用，以及本轮累计费用。输入新的告警金额后，该金额成为当前任务的警报金额，连续允许倍数重置，并以当前实际消耗为新起点；新任务恢复默认金额。
 
 费用按配置的模型单价计算，未配置价格的模型不计入费用；汇率：每 1 ${config.fxBaseCurrency} = ${Object.entries(config.fxRates).map(([currency, rate]) => `${currency} ${rate}`).join(' / ')}。默认价格和汇率为参考值，可在配置中更新。历史消耗在首次启用时只入账、不追溯拦截。
 `
@@ -1116,6 +1165,9 @@ ${triggers.length ? triggers.map((t) => `### ${new Date(t.time || 0).toLocaleStr
     generatedAt: new Date(now).toISOString(),
     cwd: path.resolve(cwd),
     thresholds: {
+      triggerBasis: 'turn-actual-cost',
+      alertAmount: config.alertAmount,
+      alertCurrency: config.alertCurrency,
       request: config.requestTokenThreshold,
       turn: config.turnTokenThreshold,
       session: config.sessionTokenThreshold,
@@ -1178,10 +1230,14 @@ export function apply(ctx, rawConfig) {
     const cwd = resolveCwd(session)
     let state
     let fresh = false
+    let migrated = false
     try {
-      state = hydrateLoaded(JSON.parse(readFileSync(sessionFile({ cwd, sessionId }, config), 'utf8')), sessionId, cwd)
+      const raw = JSON.parse(readFileSync(sessionFile({ cwd, sessionId }, config), 'utf8'))
+      state = hydrateLoaded(raw, sessionId, cwd, config)
+      migrated = raw?.alertConfigKey !== alertConfigKey(config)
     } catch {
       state = createState(sessionId, cwd)
+      state.alertConfigKey = alertConfigKey(config)
       fresh = true
     }
     states.set(sessionId, state)
@@ -1204,7 +1260,7 @@ export function apply(ctx, rawConfig) {
         if (foldEvent(state, event, config)) changed = true
       }
     }
-    if (fresh || changed) saveState(state, config)
+    if (fresh || changed || migrated) saveState(state, config)
     return state
   }
 
@@ -1227,25 +1283,28 @@ export function apply(ctx, rawConfig) {
     const fallbackTurn = conversionSnapshot(state.turnUsage.totalTokens, state.turnUsage.models, config, 'turn-current')
     const turnBefore = latest?.details?.turnBefore || fallbackTurn
     const turn = latest?.details?.turn || { tokens: state.turnUsage.totalTokens, cost: fallbackTurn, elapsedMs: null }
-    const storedConversion = latest?.details?.conversion
-    const conversion = storedConversion && storedConversion.tokensPerCurrency > 0
-      ? storedConversion
-      : fallbackTurn.tokensPerCurrency > 0
-        ? fallbackTurn
-        : conversionSnapshot(state.totals.totalTokens, state.totals.models, config, 'session-current')
-    const sourceLabel = conversionSourceLabel(conversion.source)
-    const rateText = formatConversionRate(conversion)
-    const available = conversion.tokensPerCurrency > 0
     const durationText = formatDuration(turn?.elapsedMs)
+    const activeAlert = latest?.details?.alertThreshold || activeAlertThreshold(state, config)
+    const thresholdAmount = finite(latest?.details?.thresholds?.turn)
+    let activeThresholdLine = '当前未设置警报金额，不会触发。'
+    if (activeAlert) {
+      const custom = latest?.details?.thresholdSource === 'custom-amount'
+      const converted = activeAlert.currency === activeAlert.primaryCurrency
+        ? ''
+        : `（${formatMoney(activeAlert.primaryAmount, activeAlert.primaryCurrency)}）`
+      const adjusted = multiplier > 1 && thresholdAmount > 0
+        ? `；本次触发阈值 ${formatMoney(thresholdAmount, activeAlert.primaryCurrency)}（连续允许 ${streak} 次，阈值倍数 ×${multiplier}）`
+        : ''
+      activeThresholdLine = `${custom ? '当前任务自定义警报金额' : '当前警报金额'}：${formatMoney(activeAlert.amount, activeAlert.currency)}${converted}${adjusted}。只按本次提问后的实际估算费用判断；单次调用和会话累计不触发。`
+    }
     const costShort = `本轮触发前（自你本次提问以来）：${fmt(turnBefore.totalTokens)} tokens，约 ${formatConversionCost(turnBefore)}${durationText ? `，耗时约 ${durationText}` : ''}；本次回答：${fmt(answer.tokens)} tokens，约 ${formatCostSnapshot(answer.cost)}`
     const costDetail = `${costShort}；本轮累计（含本次回答）：${fmt(turn.tokens)} tokens，约 ${formatConversionCost(turn.cost)}`
-    const amountPrompt = available
-      ? `输入新的告警金额（默认 ${conversion.currency}，可输入如 50 或 50 USD）并提交，将按${sourceLabel}消耗比折算为 token 新阈值并允许本次继续；也可选择下方选项。`
-      : `当前没有可用的消耗比（模型价格未配置），无法按金额换算；请选择下方“${ALLOW_LABEL}”或“${STOP_LABEL}”。`
-    const questionZh = `Token 守卫：检测到大量 token 消耗（阈值倍数 ×${multiplier}）。${costShort}。${amountPrompt}`
-    const detailZh = `【触发行为】${behaviorsZh}\n【触发目的】${PURPOSE}\n【消耗情况】${costDetail}\n【换算比例】${sourceLabel}：${rateText}\n【自定义阈值】输入金额并提交：允许本次继续；将当前任务的单次/单轮/单会话阈值统一设为该金额折算后的 token 数；连续允许倍数重置为默认；并以当前消耗为新起点重新计数。选择“${ALLOW_LABEL}”保持当前阈值并继续；选择“${STOP_LABEL}”终止当前轮次。新任务恢复默认阈值。\n【倍数】当前连续允许 ${streak} 次；选择“允许一次”后，下一次触发阈值会再放大 ${nextMultiplier} 倍；输入金额会重置该倍数。\n【输入格式】正数金额，默认 ${conversion.currency}，也可加已配置的币种代码，如 50 CNY 或 50 USD。`
+    const amountCurrency = activeAlert?.currency || primaryCurrency
+    const amountPrompt = `输入新的告警金额（默认 ${amountCurrency}，可输入如 50 或 50 USD）并提交：以当前实际消耗为新起点，后续新增实际费用达到该金额时再提示，并允许本次继续；也可选择下方选项。`
+    const questionZh = `Token 守卫：本次提问后的实际费用已达到警报金额（阈值倍数 ×${multiplier}）。${activeThresholdLine}${costShort}。${amountPrompt}`
+    const detailZh = `【触发行为】${behaviorsZh}\n【触发目的】${PURPOSE}\n【当前阈值】${activeThresholdLine}\n【消耗情况】${costDetail}\n【自定义阈值】输入新的告警金额并提交：允许本次继续，将该金额设为当前任务的警报金额，以当前实际消耗为新起点，并重置连续允许倍数。选择“${ALLOW_LABEL}”保持当前警报金额并继续，下一次阈值会按倍数放大；选择“${STOP_LABEL}”终止当前轮次。新任务恢复默认金额。\n【倍数】当前连续允许 ${streak} 次；下一次触发阈值将乘以 ${nextMultiplier}。输入金额会重置该倍数。\n【输入格式】正数金额，默认 ${amountCurrency}，也可加已配置的币种代码，如 50 CNY 或 50 USD。`
     const costEn = `turn before trigger: ${fmt(turnBefore.totalTokens)} tokens, about ${formatConversionCost(turnBefore)}; last answer: ${fmt(answer.tokens)} tokens, about ${formatCostSnapshot(answer.cost)}`
-    const approvalZh = `【Token 守卫｜触发行为】${behaviorsZh}\n【触发目的】${PURPOSE}\n【消耗情况】${costDetail}\n【处理】智能体已暂停下一步思考。选择“允许”仅放行这一次继续；选择“拒绝”将终止当前轮次。`
+    const approvalZh = `【Token 守卫｜触发行为】${behaviorsZh}\n【触发目的】${PURPOSE}\n【当前阈值】${activeThresholdLine}\n【消耗情况】${costDetail}\n【处理】智能体已暂停下一步思考。选择“允许”仅放行这一次继续；选择“拒绝”将终止当前轮次。`
     const approvalEn = `[Token guard | trigger behavior] ${behaviorsEn}\n[Purpose] ${PURPOSE_EN}\n[Cost] ${costEn}.\n[Action] The agent is paused before the next reasoning step. Allow continues once; Reject ends the current turn.`
     return {
       approve: ALLOW_LABEL,
@@ -1254,7 +1313,6 @@ export function apply(ctx, rawConfig) {
       detailZh,
       approvalZh,
       approvalEn,
-      conversion,
     }
   }
 
@@ -1313,8 +1371,8 @@ export function apply(ctx, rawConfig) {
                   question: questionText,
                   detail: text.detailZh,
                   options: [
-                    { label: text.approve, description: '保持当前阈值，只允许本次继续。' },
-                    { label: text.reject, description: '不更新阈值，终止当前轮次。' },
+                    { label: text.approve, description: '允许本次继续，本轮阈值按倍数放大。' },
+                    { label: text.reject, description: '终止当前轮次。' },
                   ],
                   multiSelect: false,
                 }],
@@ -1350,24 +1408,14 @@ export function apply(ctx, rawConfig) {
                 retryNote = '金额格式无效，请输入正数，例如 50 或 50 CNY。'
                 continue
               }
-              const conversion = text.conversion
-              if (!conversion || !(conversion.tokensPerCurrency > 0)) {
-                retryNote = '当前没有可用的消耗比（模型价格未配置），请选择允许或停止。'
-                continue
-              }
-              const tokens = Math.min(
-                Number.MAX_SAFE_INTEGER,
-                Math.max(1, Math.round(parsed.primaryAmount * conversion.tokensPerCurrency)),
-              )
               customRecord = {
                 amount: parsed.amount,
                 currency: parsed.currency,
                 primaryAmount: parsed.primaryAmount,
-                primaryCurrency: conversion.currency,
-                tokens,
-                conversion: { ...conversion },
+                primaryCurrency: config.displayCurrencies?.[0] || 'CNY',
                 setAt: Date.now(),
                 turn: state.turn,
+                alertConfigKey: state.alertConfigKey || alertConfigKey(config),
                 triggerIds: pending.map((trigger) => trigger.id),
               }
               outcome = 'allowed-once'
@@ -1427,14 +1475,12 @@ export function apply(ctx, rawConfig) {
         state.allowStreak = 0
         state.turnBaseline = state.turnTotal
         state.sessionBaseline = state.totals.totalTokens
+        state.turnCostBaseline = Math.max(0, finite(state.turnCost))
         const amountLabel = `${customRecord.amount} ${customRecord.currency}`
-        const tokenLabel = `${fmt(customRecord.tokens)} tokens`
-        const rateLabel = formatConversionRate(customRecord.conversion)
-        const sourceLabel = conversionSourceLabel(customRecord.conversion.source)
         for (const trigger of decided) {
           trigger.customThreshold = { ...customRecord }
-          trigger.behavior += `；用户设置新阈值：${amountLabel} ≈ ${tokenLabel}（按${sourceLabel}消耗比 ${rateLabel}）`
-          trigger.behaviorEn += `; user set threshold: ${amountLabel} ≈ ${tokenLabel} (rate ${rateLabel})`
+          trigger.behavior += `；用户设置新警报金额：${amountLabel}（只按后续新增实际费用判断）`
+          trigger.behaviorEn += `; user set alert amount: ${amountLabel} (judged by additional actual cost)`
         }
       }
       saveState(state, config)

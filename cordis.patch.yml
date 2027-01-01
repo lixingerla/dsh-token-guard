@@ -2,6 +2,8 @@
     - id: token-guard
       name: '@local/dsh-token-guard'
       config:
+        alertAmount: 0.5
+        alertCurrency: CNY
         requestTokenThreshold: 1000000
         turnTokenThreshold: 2500000
         sessionTokenThreshold: 25000000
